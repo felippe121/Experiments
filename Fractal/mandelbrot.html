@@ -65,6 +65,13 @@
     content: ""; position: absolute; right: -4px; top: -12px;
     border: 14px solid transparent; border-left: 24px solid #fff; border-right: 0;
   }
+  #export { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(0, 0, 0, 0.55); }
+  #export > div {
+    width: 320px; max-width: calc(100vw - 60px); padding: 14px 16px; border-radius: 8px;
+    background: rgb(12, 14, 20); border: 1px solid rgba(255, 255, 255, 0.18); color-scheme: dark;
+  }
+  #export p { margin: 0 0 8px; }
+  #export progress { width: 100%; accent-color: #5b8fd6; }
   #msg {
     position: fixed; inset: 0; display: grid; place-items: center;
     padding: 20px; text-align: center; font-size: 16px; background: #000;
@@ -81,6 +88,11 @@
   <div class="row"><select id="fractal" aria-label="Fractal" title="Trocar de fractal (F)"></select></div>
   <p id="about"></p>
   <div class="row"><button id="bSeed" title="Gerar outro ao acaso (G)" hidden>Sortear outro</button></div>
+  <div class="row" id="views" hidden>
+    <button id="bTilt" title="Ver os dois juntos">3D</button>
+    <button id="bTop" title="De cima: o conjunto de Mandelbrot">Mandelbrot</button>
+    <button id="bFront" title="De frente: o diagrama de bifurcação">Diagrama</button>
+  </div>
   <dl>
     <dt>Zoom</dt><dd id="vZoom"></dd>
     <dt id="tX">Real</dt><dd id="vRe"></dd>
@@ -100,6 +112,13 @@
     <button id="bReset" title="Voltar ao início (R)">Início</button>
     <button id="bSave" title="Salvar PNG (S)">Salvar PNG</button>
     <button id="bHide" title="Mostrar ou ocultar o painel (H)">Ocultar</button>
+  </div>
+  <div class="row">
+    <select id="pngSize" aria-label="Tamanho do PNG" title="Tamanho da imagem salva">
+      <option value="">PNG: tamanho da tela</option>
+      <option value="4k">PNG: 4K (3840 × 2160)</option>
+      <option value="8k">PNG: 8K (7680 × 4320)</option>
+    </select>
   </div>
   <div class="row">
     <button id="bSound" title="Ouvir a vista (M)" aria-pressed="false">Ouvir</button>
@@ -126,7 +145,14 @@
   <div class="row"><label>Velocidade <input id="modRate" type="range" min="0" max="1" step="0.01" value="0.7"></label><output id="vRate"></output></div>
   <div class="row"><label>Intensidade <input id="modDepth" type="range" min="0" max="1" step="0.01" value="0.5"></label><output id="vDepth"></output></div>
   <p id="soundInfo" role="status"></p>
-  <p id="help">Roda ou duplo clique: aproximar. Clique direito: afastar. Arrastar: mover. F: trocar de fractal. G: sortear outro. P: trocar paleta. M: som. E ou Shift + arrastar: marcar área. X: tela toda. V: ida e volta. C: sentido contrário. D: início da varredura. N: modulador. H: painel.</p>
+  <p id="help">Roda ou duplo clique: aproximar. Clique direito: afastar. Arrastar: mover (nos 3D, girar). Botão do scroll + arrastar: mover sempre. F: trocar de fractal. G: sortear outro. P: trocar paleta. M: som. E ou Shift + arrastar: marcar área. X: tela toda. V: ida e volta. C: sentido contrário. D: início da varredura. N: modulador. H: painel.</p>
+</div>
+<div id="export" role="dialog" aria-label="Exportando imagem" hidden>
+  <div>
+    <p id="exportText" role="status"></p>
+    <progress id="exportBar" max="1" value="0"></progress>
+    <div class="row"><button id="exportStop" title="Cancelar (Esc)">Cancelar</button></div>
+  </div>
 </div>
 <div id="msg" hidden></div>
 <script>
@@ -535,7 +561,7 @@ void sampleAt(vec2 d, out float v, out bool quiet, out vec3 col) {
     vec4 s = u_octS[i];
     if (s.y == 0.0) continue;
     vec2 q = u_oct[i].zw + d * s.x, c = floor(q);
-    h += s.y * noise(ivec2(u_oct[i].xy) + ivec2(c), q - c, int(s.z)) * vec3(1.0, s.xx);
+    h += s.y * noise(ivec2(u_oct[i].xy) + ivec2(c), q - c, int(s.z)) * vec3(1.0, s.xx * s.w);
   }
   quiet = h.x < 0.0;
   v = max(h.x, 0.0);
@@ -761,6 +787,393 @@ void main() {
 
 // Mostra a última imagem pronta, movida e ampliada para a vista atual. O canal
 // alfa conta as amostras de cada pixel.
+// Mandelbrot 3D: a base é o plano de c e a altura é a parte real dos valores em que
+// a órbita de c se estabiliza (com sinal trocado, como no mapa logístico). Um ciclo de
+// período p dá p folhas. Sobre o eixo real isto é o diagrama de bifurcação.
+// A base é amostrada em colunas de pixels da tela (a) e em profundidade (b).
+// Precisão dobrada: cada número é a soma de dois floats (maior, resto), ~14 dígitos.
+// one vale 1. Sem ele o compilador "simplifica" b - ((a + b) - a) para zero, que é
+// justamente o resto que interessa. Vem de uma textura porque, sendo um uniform, o driver
+// recompila o shader depois de alguns usos com o valor fixo e faz a mesma simplificação.
+// Pelo mesmo motivo, os números são cortados em bits.
+const BIF_MATH = `
+uniform highp sampler2D u_ones;
+float one = 1.0;
+void begin() { one = texelFetch(u_ones, ivec2(0), 0).x; }
+vec2 quick(float a, float b) { float s = a + b; return vec2(s, b - (s * one - a)); }
+vec2 add(vec2 a, vec2 b) {
+  float s = a.x + b.x, v = s * one - a.x, e = (a.x - (s * one - v)) + (b.x - v);
+  return quick(s, e + (a.y + b.y));
+}
+float top12(float a) { return uintBitsToFloat(floatBitsToUint(a) & 0xfffff000u); }
+vec2 prod(float a, float b) {
+  float p = a * b, ah = top12(a), al = a - ah, bh = top12(b), bl = b - bh;
+  return vec2(p, ((ah * bh - p * one) + ah * bl + al * bh) + al * bl);
+}
+vec2 mul2(vec2 a, vec2 b) { vec2 p = prod(a.x, b.x); return quick(p.x, p.y + (a.x * b.y + a.y * b.x)); }
+vec2 root(vec2 a) {
+  float x = sqrt(a.x);
+  vec2 p = prod(x, x);
+  // p.x * one: senão a placa funde a.x - x * x numa conta só e o erro sai descontado duas vezes.
+  return quick(x, ((a.x - p.x * one) - p.y + a.y) / (2.0 * x));
+}
+// Complexo: (real, imaginário), cada um com dois floats.
+vec4 cadd(vec4 a, vec4 b) { return vec4(add(a.xy, b.xy), add(a.zw, b.zw)); }
+vec4 step2(vec4 z, vec4 c) {
+  return vec4(add(add(mul2(z.xy, z.xy), -mul2(z.zw, z.zw)), c.xy), add(2.0 * mul2(z.xy, z.zw), c.zw));
+}
+`;
+// A mesma conta em precisão simples, bem mais rápida: basta para as vistas afastadas.
+const BIF_FAST = `
+void begin() {}
+vec2 add(vec2 a, vec2 b) { return vec2(a.x + b.x + (a.y + b.y), 0.0); }
+vec2 mul2(vec2 a, vec2 b) { return vec2((a.x + a.y) * (b.x + b.y), 0.0); }
+vec4 cadd(vec4 a, vec4 b) { return vec4(add(a.xy, b.xy), add(a.zw, b.zw)); }
+vec4 step2(vec4 z, vec4 c) { return vec4(z.x * z.x - z.z * z.z + c.x + c.y, 0.0, 2.0 * z.x * z.z + c.z + c.w, 0.0); }
+vec2 root(vec2 a) { return vec2(sqrt(a.x), 0.0); }
+`;
+const BIF_PLACE = BIF_MATH + `
+vec2 mul(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+float hash(uint x) { x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16; return float(x >> 8) * 5.9604645e-8; }
+uniform vec4 u_yaw, u_pitch;      // cosseno e seno
+uniform vec4 u_x;                 // a da coluna 0 e passo por coluna
+uniform vec4 u_seg[64];           // trechos de b que aparecem: linhas de.. até.., b inicial
+uniform float u_wide[64];         // e largura em b
+uniform int u_segs;
+uniform float u_shift;
+const float ROWS = 1024.0;
+vec2 depthAt(int row) {
+  float r = (float(row) + u_shift) / ROWS;
+  int i = 0;
+  while (i < u_segs - 1 && r >= u_seg[i].y) i++;
+  vec4 s = u_seg[i];
+  return add(s.zw, vec2((r - s.x) / (s.y - s.x) * u_wide[i], 0.0));
+}
+float rowOf(vec2 b) {             // o inverso, entre 0 e 1
+  float r = 0.0;
+  for (int i = 0; i < u_segs; i++) {
+    float d = add(b, -u_seg[i].zw).x;
+    if (d < 0.0) break;
+    r = mix(u_seg[i].x, u_seg[i].y, min(1.0, d / u_wide[i]));
+  }
+  return r;
+}
+vec2 columnAt(float c) { return add(u_x.xy, mul2(u_x.zw, vec2(c, 0.0))); }
+vec4 baseAt(vec2 a, vec2 b) {
+  return vec4(add(mul2(b, u_yaw.zw), -mul2(a, u_yaw.xy)), -add(mul2(a, u_yaw.zw), mul2(b, u_yaw.xy)));
+}
+// Num raio de visão, mais perto é o mesmo que b menor, e a linha da grade dá essa ordem
+// com folga em qualquer zoom. Visto quase de cima b não muda, e vale a altura.
+float layer(float row, float b, float z) { return u_pitch.x > 0.1 ? 2.0 * row - 1.0 : 0.2 * (b * u_pitch.x + z * u_pitch.z); }`;
+
+// Para cada c: um ponto do ciclo atrator, a derivada dele em c, o período e o
+// |multiplicador|. O ciclo é refinado por Newton, então vale até a borda.
+// Com u_far, em vez disso diz se algum ponto do ciclo pode cair na tela.
+const BIF_STATE = `#version 300 es
+precision highp float;
+precision highp int;
+${BIF_PLACE}
+uniform int u_iter;
+uniform bool u_far;
+uniform float u_tiny;             // o que conta como zero nesta precisão
+uniform vec2 u_midY, u_cell;      // centro da vista; passo em b e em a
+uniform float u_reach;
+layout(location = 0) out vec4 o;
+layout(location = 1) out vec4 info;
+float gap(vec4 a, vec4 b) { vec4 d = cadd(a, -b); return max(abs(d.x), abs(d.z)); }
+// A altura, que varia com c, pode cair na tela dentro desta célula?
+bool visible(vec2 b, vec4 z, vec2 d, int steps, float spread, vec4 c) {
+  vec2 floorY = add(mul2(b, u_pitch.zw), -u_midY);
+  for (int i = 0; i < steps && dot(z.xz, z.xz) < 9.0; i++) {
+    float steep = length(d), slope = abs(u_pitch.z - u_pitch.x * (d.x * u_yaw.z + d.y * u_yaw.x));
+    if (steep < 500.0 && abs(add(floorY, -mul2(z.xy, u_pitch.xy)).x) < u_reach + spread * (u_cell.x * slope + 0.5 * u_cell.y * u_pitch.x * steep)) return true;
+    d = min(max(2.0 * mul(z.xz, d) + vec2(1.0, 0.0), -1e18), 1e18);
+    z = step2(z, c);
+  }
+  return false;
+}
+void main() {
+  begin();
+  vec2 b = depthAt(int(gl_FragCoord.y));
+  vec4 c = baseAt(columnAt(floor(gl_FragCoord.x)), b), z = vec4(0.0), seen = vec4(9.0);
+  vec2 g = vec2(0.0);
+  o = info = vec4(0.0);
+  int next = 32;
+  for (int i = 0; i < u_iter; i++) {
+    if (u_far) g = min(max(2.0 * mul(z.xz, g) + vec2(1.0, 0.0), -1e18), 1e18);
+    z = step2(z, c);
+    float r = dot(z.xz, z.xz);
+    if (r > (u_far ? 1e4 : 16.0)) {
+      // Fora do conjunto, mas perto dele: as cópias menores que a célula têm ciclos que
+      // acompanham a órbita de 0.
+      if (u_far && sqrt(r) * 0.5 * log(r) < 3.0 * max(u_cell.x, u_cell.y) * length(g)) o.x = visible(b, c, vec2(1.0, 0.0), 48, 3.0, c) ? 1.0 : 0.0;
+      return;
+    }
+    if (gap(z, seen) < u_tiny) break;
+    if (i >= next) { seen = z; next *= 2; }
+  }
+  vec4 w = z;
+  for (int p = 1; p <= 128; p++) {
+    w = step2(w, c);
+    if (gap(w, z) > 0.1) continue;
+    vec4 y = z, x;
+    vec2 l, d;
+    float miss = 1.0;
+    for (int k = 0; k < 7; k++) {
+      x = y; l = vec2(1.0, 0.0); d = vec2(0.0);
+      for (int i = 0; i < p; i++) {
+        d = 2.0 * mul(x.xz, d) + vec2(1.0, 0.0);
+        l = 2.0 * mul(x.xz, l);
+        x = step2(x, c);
+      }
+      vec2 q = vec2(1.0, 0.0) - l;
+      q = vec2(q.x, -q.y) / max(dot(q, q), 1e-14);
+      d = mul(d, q);
+      x = cadd(x, -y);
+      vec2 move = mul(x.xz, q);
+      miss = length(move);
+      if (!(miss < 4.0)) break;
+      y = cadd(y, vec4(move.x, 0.0, move.y, 0.0));
+      if (miss < 0.1 * u_tiny) break;
+    }
+    if (miss < 1e-4 && dot(l, l) < 1.0) {
+      // Perto da borda a espiral lenta pode ter dado um múltiplo do período.
+      int real = p;
+      x = y;
+      for (int q = 1; q < p; q++) {
+        x = step2(x, c);
+        if (p % q == 0 && gap(x, y) < max(10.0 * miss, 1000.0 * u_tiny)) { real = q; break; }
+      }
+      if (u_far) { o.x = visible(b, y, d, real, 1.5, c) ? 1.0 : 0.0; return; }
+      o = y;
+      info = vec4(d, float(real), pow(length(l), float(real) / float(p)));
+      return;
+    }
+  }
+  if (u_far) o.x = visible(b, c, vec2(1.0, 0.0), 48, 3.0, c) ? 1.0 : 0.0;
+}`;
+
+// Cada amostra vira um traço vertical de um pixel de largura, na inclinação da
+// superfície, do tamanho do passo em b: os traços vizinhos se emendam sem furos.
+const BIF_SHEET_VS = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+${BIF_PLACE}
+uniform sampler2D u_tex, u_info;
+uniform int u_col0, u_cols, u_phases;
+uniform float u_width, u_db, u_halfY, u_pxY;
+uniform vec2 u_midY;
+uniform vec3 u_pal[6];
+flat out vec3 col;
+vec3 ramp(float x) {
+  float t = fract(x) * 6.0;
+  int k = int(t) % 6;
+  return mix(u_pal[k], u_pal[(k + 1) % 6], smoothstep(0.0, 1.0, fract(t)));
+}
+void main() {
+  begin();
+  int i = gl_VertexID >> 1, column = u_col0 + i % u_cols, row = i / u_cols;
+  vec4 s = texelFetch(u_info, ivec2(column, row), 0);
+  int p = int(s.z), want = gl_InstanceID;
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  col = vec3(0.0);
+  if (want >= p) return;
+  vec2 b = depthAt(row), d = s.xy, floorY = add(mul2(b, u_pitch.zw), -u_midY);
+  vec4 c = baseAt(columnAt(float(column)), b), z = texelFetch(u_tex, ivec2(column, row), 0);
+  float y = 0.0, len = 0.0;
+  bool found = false;
+  // A passada n mostra o n-ésimo ponto do ciclo que cai na tela.
+  for (int j = 0; j < p; j++) {
+    float slope = u_pitch.z - u_pitch.x * (d.x * u_yaw.z + d.y * u_yaw.x);
+    float dy = clamp(u_db * slope, -4.0 * u_halfY, 4.0 * u_halfY);
+    len = max(abs(dy), 1.3 * u_pxY) * (dy < 0.0 ? -1.0 : 1.0);
+    y = add(floorY, -mul2(z.xy, u_pitch.xy)).x;
+    if (abs(y) < u_halfY + 0.5 * abs(len) && want-- == 0) { found = true; break; }
+    d = 2.0 * mul(z.xz, d) + vec2(1.0, 0.0);
+    z = step2(z, c);
+  }
+  if (!found) return;
+  float side = (gl_VertexID & 1) == 0 ? -0.5 : 0.5;
+  float r = (float(row) + u_shift + side) / ROWS;
+  gl_Position = vec4((float(column) + 0.5) / u_width * 2.0 - 1.0, (y + side * len) / u_halfY, layer(r, b.x, z.x), 1.0);
+  vec3 n = normalize(vec3(-d.x, 1.0, -d.y));
+  vec3 eye = vec3(u_yaw.z * u_pitch.x, u_pitch.z, u_yaw.x * u_pitch.x);
+  if (dot(n, eye) < 0.0) n = -n;
+  vec3 lamp = normalize(eye + vec3(-0.5 * u_yaw.x, 0.7, 0.5 * u_yaw.z));
+  float light = 0.35 + 0.75 * max(dot(n, lamp), 0.0);
+  col = ramp(0.53 + 0.11 * log2(float(p)));
+  col *= light * 0.9 / max(max(col.r, col.g), max(col.b, 0.2));
+  col = mix(col, vec3(1.0), 0.55 * smoothstep(0.9, 1.0, s.w));
+}`;
+const BIF_FLAT = `#version 300 es
+precision highp float;
+flat in vec3 col;
+out vec4 o;
+void main() { o = vec4(col, 1.0); }`;
+
+// Eixo real: cada texel é um c, iterado desde 0 (a órbita que sempre acha o ciclo).
+// Guarda z e c. Com u_all falso, só os ciclos ficam: o caos é desenhado por BIF_CHAOS.
+const BIF_AXIS = `#version 300 es
+precision highp float;
+precision highp int;
+${BIF_PLACE}
+uniform vec4 u_range;             // início e largura
+uniform float u_cols;
+uniform int u_iter;
+uniform bool u_all, u_columns;    // u_columns: uma coluna da tela por texel, sem sorteio
+out vec4 o;
+// No caos, a órbita pode ficar presa em p faixas que visita em rodízio (dentro de uma
+// cópia pequena do diagrama). A faixa k vai de z_k a z_k+p, onde z_k é a órbita de 0;
+// vale se só a faixa p contém o 0, com z_p na ponta mais longe, e z_3p não sai dela.
+int bandsOf(vec2 c) {
+  float z[193];
+  vec2 w = vec2(0.0);
+  for (int i = 1; i <= 192; i++) { w = add(mul2(w, w), c); z[i] = w.x; }
+  for (int p = 64; p > 1; p--) {
+    if (z[p] * z[2 * p] >= 0.0 || abs(z[2 * p]) > abs(z[p]) || z[3 * p] < min(z[p], z[2 * p]) || z[3 * p] > max(z[p], z[2 * p])) continue;
+    int k = 1;
+    while (k < p && z[k] * z[k + p] > 0.0) k++;
+    if (k == p) return p;
+  }
+  return 1;
+}
+void main() {
+  begin();
+  uvec2 q = uvec2(gl_FragCoord.xy);
+  uint seed = q.x + q.y * 4099u + uint(u_shift * 65536.0) * 7919u;
+  vec2 c = u_columns ? add(u_range.xy, mul2(u_range.zw, vec2(float(q.x), 0.0)))
+    : add(u_range.xy, mul2(u_range.zw, vec2((float(q.x) + hash(seed)) / u_cols, 0.0)));
+  vec2 z = vec2(0.0);
+  if (c.x > 0.25 || c.x < -2.0) { o = u_columns ? vec4(0.0) : vec4(9.0, 0.0, c); return; }
+  float grow = 0.0;
+  int total = u_iter + int(256.0 * hash(seed + 77777777u)), late = u_iter / 2;
+  for (int i = 0; i < total; i++) {
+    z = add(mul2(z, z), c);
+    if (i >= late) grow += log(max(abs(2.0 * z.x), 1e-12));
+  }
+  if (u_columns) o = vec4(grow > 0.002 * float(total - late) ? float(bandsOf(c)) : 0.0, 0.0, 0.0, 1.0);
+  else o = vec4(u_all || grow <= 0.0 ? z : vec2(9.0, 0.0), c);
+}`;
+const BIF_AXIS_VS = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+${BIF_PLACE}
+uniform sampler2D u_tex;
+uniform vec4 u_mid;
+uniform vec4 u_to;                // da vista para a tela
+uniform float u_size;
+uniform int u_side;
+void main() {
+  begin();
+  vec4 s = texelFetch(u_tex, ivec2(gl_VertexID % u_side, gl_VertexID / u_side), 0);
+  gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+  gl_PointSize = u_size;
+  if (s.x > 5.0) return;
+  vec2 z = s.xy, c = s.zw, b = mul2(c, u_yaw.zw);
+  for (int i = 0; i < gl_InstanceID; i++) z = add(mul2(z, z), c);
+  vec2 p = vec2(add(-mul2(c, u_yaw.xy), -u_mid.xy).x, add(add(mul2(b, u_pitch.zw), -mul2(z, u_pitch.xy)), -u_mid.zw).x);
+  gl_Position = vec4(dot(p, u_to.xy), dot(p, u_to.zw), clamp(layer(rowOf(b), b.x, z.x) - 0.003, -0.999, 0.999), 1.0);
+}`;
+const BIF_AXIS_FS = `#version 300 es
+precision highp float;
+uniform float u_gain;
+out vec4 o;
+void main() { o = vec4(1.0, 0.96, 0.88, u_gain); }`;
+
+// Caos do eixo real: a densidade com que a órbita visita cada altura, em qualquer zoom.
+// Em vez de esperar a órbita passar por ali, volta no tempo: quem chega em h vem de
+// +-sqrt(h - c), e cada passo divide a densidade por |2z|. São muitos caminhos, então
+// segue 8 sorteados e os redistribui pelo peso. Com o atrator em p faixas, só a que contém
+// o 0 tem duas origens possíveis; nas outras o caminho é um só.
+const BIF_CHAOS = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+${BIF_PLACE}
+uniform sampler2D u_tex;
+uniform vec4 u_c;                 // c da coluna 0 e passo por coluna
+uniform vec4 u_y;                 // altura na tela da linha 0 e passo por linha
+uniform vec2 u_perPitch;          // 1 / cosseno
+uniform int u_steps;
+uniform float u_span;             // altura da vista
+out vec4 o;
+const int M = 8;
+void main() {
+  begin();
+  ivec2 at = ivec2(gl_FragCoord.xy);
+  int p = int(texelFetch(u_tex, ivec2(at.x, 0), 0).x);
+  if (p < 1) discard;
+  vec2 c = add(u_c.xy, mul2(u_c.zw, vec2(float(at.x), 0.0))), b = mul2(c, u_yaw.zw);
+  vec2 h = mul2(add(mul2(b, u_pitch.zw), -add(u_y.xy, mul2(u_y.zw, vec2(float(at.y), 0.0)))), u_perPitch);
+  // Em que faixa h está, e de que lado do 0 fica cada uma.
+  vec2 z = c, far = c;
+  for (int i = 0; i < p; i++) far = add(mul2(far, far), c);
+  uint side[2] = uint[2](0u, 0u);
+  int band = 0;
+  float edge = 0.0, size = 1.0;
+  for (int k = 1; k <= p; k++) {
+    float d0 = add(h, -z).x, d1 = add(h, -far).x;
+    if (band == 0 && ((d0 >= 0.0) != (d1 >= 0.0))) { band = k; edge = min(abs(d0), abs(d1)); size = abs(d0 - d1); }
+    if (z.x < 0.0) side[k >> 5 & 1] |= 1u << (k & 31);
+    if (k == p) break;
+    z = add(mul2(z, z), c);
+    far = add(mul2(far, far), c);
+  }
+  if (band == 0) discard;
+  bool swap = z.x > far.x;
+  vec2 low = swap ? far : z, top = swap ? z : far;
+  uint seed = uint(at.x) * 1973u + uint(at.y) * 9277u + uint(u_shift * 65536.0) * 26699u;
+  vec2 y[M], pick[M];
+  float w[M];
+  for (int i = 0; i < M; i++) y[i] = h;
+  float density = 1.0 / (float(p) * (top.x - low.x));
+  int rounds = max(14, u_steps / p);
+  for (int n = 0; n < rounds; n++) {
+    float sum = 0.0;
+    for (int i = 0; i < M; i++) {
+      float weight = 1.0;
+      for (int k = band; k > 1; k--) {
+        vec2 r = root(add(y[i], -c));
+        if (!(r.x > 0.0)) { weight = 0.0; break; }
+        weight *= 0.5 / r.x;
+        y[i] = (side[(k - 1) >> 5 & 1] >> ((k - 1) & 31) & 1u) == 1u ? -r : r;
+      }
+      vec2 t = add(y[i], -c);
+      w[i] = 0.0;
+      if (t.x <= 0.0 || weight == 0.0) continue;
+      vec2 r = root(t);
+      bool plus = add(top, -r).x >= 0.0, minus = add(r, low).x <= 0.0;
+      if (!plus && !minus) continue;
+      w[i] = weight * (plus && minus ? 1.0 : 0.5) / r.x;
+      y[i] = !minus || (plus && hash(seed + uint(n * M + i) * 7919u) < 0.5) ? r : -r;
+      sum += w[i];
+    }
+    band = p;
+    if (sum <= 0.0) discard;
+    density *= sum / float(M);
+    float reach = hash(seed + uint(n) * 104729u + 5u) * sum / float(M), have = w[0];
+    int j = 0;
+    for (int i = 0; i < M; i++) {
+      while (have < reach && j < M - 1) have += w[++j];
+      pick[i] = y[j];
+      reach += sum / float(M);
+    }
+    y = pick;
+  }
+  // Brilho relativo à média da faixa. Junto às pontas a densidade cresce como 1/raiz da
+  // distância; descontar isso na escala da vista mantém o contraste em qualquer zoom.
+  float bright = density * float(p) * size * sqrt(min(1.0, 4.0 * (edge + u_span) / size));
+  gl_FragDepth = 0.5 + 0.5 * clamp(layer(rowOf(b), b.x, h.x) - 0.003, -0.999, 0.999);
+  o = vec4(1.0, 0.96, 0.88, 1.0 - exp(-0.45 * bright));
+}`;
+const BIF_COPY = `#version 300 es
+precision highp float;
+uniform sampler2D u_tex;
+out vec4 o;
+void main() { o = vec4(min(texelFetch(u_tex, ivec2(gl_FragCoord.xy), 0).rgb, 1.0), 1.0); }`;
+
 const FS_SHOW = `#version 300 es
 precision highp float;
 uniform sampler2D u_acc;
@@ -774,9 +1187,9 @@ void main() {
   o = vec4(c.rgb / max(c.a, 1.0), 1.0);
 }`;
 
-function makeProgram(fs) {
+function makeProgram(fs, vs = VS) {
   const prog = gl.createProgram();
-  for (const [type, src] of [[gl.VERTEX_SHADER, VS], [gl.FRAGMENT_SHADER, fs]]) {
+  for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]]) {
     const s = gl.createShader(type);
     gl.shaderSource(s, src);
     gl.compileShader(s);
@@ -1063,7 +1476,7 @@ const mandelKind = {
 
 // --- Os que cabem em precisão simples: o zoom tem limite menor ---
 const mengerKind = {
-  source: MENGER, unit: () => 1, prepare() {},
+  source: MENGER, unit: () => 1, prepare() {}, pivot: () => findPivot(),
   bind(u, view) {
     const { right, up, back } = cameraAxes(view);
     gl.uniform3fv(u.right, right);
@@ -1103,7 +1516,7 @@ function findPivot() {
 }
 let pivot = null;           // vale durante um arraste
 function rotate(dx, dy) {
-  pivot ??= findPivot();
+  pivot ??= F.kind.pivot();
   const project = () => { const { right, up } = cameraAxes(); return [dot3(pivot, right), dot3(pivot, up)]; };
   const [x0, y0] = project();
   S.yaw = (S.yaw - dx * 0.008) % (2 * Math.PI);
@@ -1114,6 +1527,317 @@ function rotate(dx, dy) {
   if (area) { area.cx += mx; area.cy += my; }     // a área fica parada na tela
   changed();
 }
+// --- Mandelbrot 3D com o diagrama de bifurcação ---
+const BIF_ROWS = 1024, BIF_PHASES = 8, BIF_AXIS_SIDE = 1024, BIF_COARSE = 32;
+const BIF_FINE = 0.02;                    // abaixo desta altura de vista, precisão dobrada
+const two = (...xs) => xs.flatMap(x => [Math.fround(x), x - Math.fround(x)]);     // um double em dois floats
+const bifKind = {
+  samples: 32, sets: null, programs: null, fine: false, segs: [], target: null, size: null,
+  // Texturas, destinos e programas, criados no primeiro uso.
+  setup(fine) {
+    const target = (textures, depth) => {
+      const fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+      textures.forEach((t, i) => gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, t, 0));
+      gl.drawBuffers(textures.map((_, i) => gl.COLOR_ATTACHMENT0 + i));
+      if (depth) gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      return fbo;
+    };
+    if (!this.sets) {
+      this.sets = {};
+      const coarse = makeTexture();
+      upload(coarse, gl.RGBA32F, BIF_COARSE, BIF_ROWS, gl.RGBA, null);
+      this.coarse = target([coarse]);
+      this.ones = makeTexture();
+      upload(this.ones, gl.RGBA32F, 1, 1, gl.RGBA, new Float32Array([1, 1, 1, 1]));
+      this.axisTex = makeTexture();
+      upload(this.axisTex, gl.RGBA32F, BIF_AXIS_SIDE, BIF_AXIS_SIDE / 2, gl.RGBA, null);
+      this.axis = target([this.axisTex]);
+      this.state = [makeTexture(), makeTexture()];
+      this.columnTex = makeTexture();
+      this.imageTex = makeTexture();
+      this.depth = gl.createRenderbuffer();
+      this.read = new Float32Array(4 * BIF_COARSE * BIF_ROWS);
+    }
+    this.fine = fine;
+    this.programs = this.sets[fine] ??= (() => {
+      const make = (fs, vs) => { const [f, v] = [fs, vs ?? VS].map(s => fine ? s : s.replace(BIF_MATH, BIF_FAST)); return makeProgram(f, v); };
+      return { state: make(BIF_STATE), sheet: make(BIF_FLAT, BIF_SHEET_VS), axis: make(BIF_AXIS), dots: make(BIF_AXIS_FS, BIF_AXIS_VS), chaos: make(BIF_CHAOS), copy: make(BIF_COPY) };
+    })();
+    const { w, h } = this.size ?? { w: canvas.width, h: canvas.height };     // outro tamanho ao exportar
+    if (this.target?.w === w && this.target.h === h) return;
+    for (const t of this.state) upload(t, gl.RGBA32F, w, BIF_ROWS, gl.RGBA, null);
+    upload(this.columnTex, gl.RGBA32F, w, 1, gl.RGBA, null);
+    gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    gl.bindRenderbuffer(gl.RENDERBUFFER, this.depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+    if (this.target) for (const k of ['state', 'image', 'columns']) gl.deleteFramebuffer(this.target[k]);
+    this.target = { w, h, state: target(this.state), image: target([this.imageTex], this.depth), columns: target([this.columnTex]) };
+  },
+  use({ prog, u }, view, x0, step, shift) {
+    gl.useProgram(prog);
+    gl.uniform1i(u.ones, 7);
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D, this.ones);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.uniform1f(u.tiny, this.fine ? 1e-12 : 1e-7);
+    gl.uniform4f(u.yaw, ...two(Math.cos(view.yaw), Math.sin(view.yaw)));
+    gl.uniform4f(u.pitch, ...two(Math.cos(view.pitch), Math.sin(view.pitch)));
+    gl.uniform4f(u.x, ...two(x0, step));
+    gl.uniform1f(u.shift, shift);
+    gl.uniform1i(u.iter, view.iters);
+    gl.uniform1i(u.segs, this.segs.length);
+    if (this.segs.length) {
+      const total = this.total();
+      let at = 0;
+      gl.uniform4fv(u.seg, this.segs.flatMap(([a, b]) => { const from = at; at += (b - a) / total; return [from, at, ...two(a)]; }));
+      gl.uniform1fv(u.wide, this.segs.map(([a, b]) => b - a));
+    }
+    return u;
+  },
+  total() { return this.segs.reduce((n, [a, b]) => n + b - a, 0); },
+  // Quais profundidades aparecem na vista. Uma grade grossa acha os trechos e é
+  // refeita só dentro deles, até o passo chegar perto do pixel.
+  prepare(view) {
+    if (!canAccumulate) { fail('Este fractal precisa de texturas de ponto flutuante, que esta placa não oferece.'); return false; }
+    this.setup(view.span < BIF_FINE);
+    const cy = Math.cos(view.yaw), sy = Math.sin(view.yaw), W = BIF_COARSE;
+    const mx = toDouble(view.cx), my = toDouble(view.cy), box = [], da = view.w / (W - 1);
+    for (const X of [-0.5, 2]) for (const Z of [-1.15, 1.15]) box.push(-X * sy - Z * cy);
+    this.segs = [[Math.min(...box), Math.max(...box)]];
+    for (let round = 0; round < 12; round++) {
+      const old = this.total(), db = old / BIF_ROWS;
+      if (round && db < view.h / 2000) break;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.coarse);
+      gl.viewport(0, 0, W, BIF_ROWS);
+      const u = this.use(this.programs.state, view, mx - view.w / 2, da, 0.5);
+      gl.uniform1i(u.far, 1);
+      gl.uniform2f(u.midY, ...two(my));
+      gl.uniform2f(u.cell, db, da);
+      gl.uniform1f(u.reach, 0.55 * view.h);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.readPixels(0, 0, W, BIF_ROWS, gl.RGBA, gl.FLOAT, this.read);
+      const mid = [], next = [];
+      let at = 0, seg = 0;
+      for (let row = 0; row < BIF_ROWS; row++) {
+        const t = (row + 0.5) * db;
+        while (seg < this.segs.length - 1 && t >= at + this.segs[seg][1] - this.segs[seg][0]) { at += this.segs[seg][1] - this.segs[seg][0]; seg++; }
+        mid.push(this.segs[seg][0] + t - at);
+      }
+      for (let row = 0; row < BIF_ROWS; row++) {
+        let hit = false;
+        for (let i = 0; i < W && !hit; i++) hit = this.read[4 * (row * W + i)] > 0;
+        if (!hit) continue;
+        const a = mid[row] - 2.5 * db, b = mid[row] + 2.5 * db, last = next[next.length - 1];
+        if (last && a <= last[1]) last[1] = b; else next.push([a, b]);
+      }
+      while (next.length > 64) {
+        let k = 1;
+        for (let i = 2; i < next.length; i++) if (next[i][0] - next[i - 1][1] < next[k][0] - next[k - 1][1]) k = i;
+        next[k - 1][1] = next[k][1];
+        next.splice(k, 1);
+      }
+      this.segs = next;
+      if (!next.length || this.total() > 0.85 * old) break;
+    }
+  },
+  // Trecho de c do eixo real que aparece na vista.
+  realRange(view) {
+    const cos = Math.cos(view.yaw), mx = toDouble(view.cx);
+    if (Math.abs(cos) < 1e-6) return [-2, 0.25];
+    const ends = [-(mx - view.w / 2) / cos, -(mx + view.w / 2) / cos].sort((a, b) => a - b);
+    return [Math.max(-2, ends[0]), Math.min(0.25, ends[1])];
+  },
+  // Pontos do diagrama no eixo real. to: da vista para a tela (-1 a 1).
+  drawAxis(fbo, w, h, view, to, shift, size, gain, repeat, all) {
+    const range = this.realRange(view);
+    if (!(range[0] < range[1])) return;
+    const { axis, dots } = this.programs, N = BIF_AXIS_SIDE;
+    gl.disable(gl.BLEND);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.axis);
+    gl.viewport(0, 0, N, N / 2);
+    let u = this.use(axis, { ...view, iters: 2 * view.iters }, 0, 0, shift);
+    gl.uniform4f(u.range, ...two(range[0], range[1] - range[0]));
+    gl.uniform1f(u.cols, N);
+    gl.uniform1i(u.all, all);
+    gl.uniform1i(u.columns, 0);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.viewport(0, 0, w, h);
+    u = this.use(dots, view, 0, 0, shift);
+    gl.bindTexture(gl.TEXTURE_2D, this.axisTex);
+    gl.uniform4f(u.mid, ...two(toDouble(view.cx), toDouble(view.cy)));
+    gl.uniform4f(u.to, ...to);
+    gl.uniform1i(u.side, N);
+    gl.uniform1f(u.size, size);
+    if (gain) {
+      const px = view.h / h, wide = Math.max(1, Math.abs(Math.cos(view.yaw)) * (range[1] - range[0]) / px);
+      const perPixel = N * N / 2 * repeat * size * size / wide / clamp(3 * Math.cos(view.pitch) / px, 1, 1000);
+      gl.uniform1f(u.gain, Math.min(1, gain / perPixel));
+      gl.enable(gl.BLEND);
+      gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    } else gl.uniform1f(u.gain, 1);
+    gl.drawArraysInstanced(gl.POINTS, 0, N * N / 2, repeat);
+    gl.disable(gl.BLEND);
+  },
+  drawChaos(view, x0, px, y0, shift) {
+    const { w, h, image, columns } = this.target, { axis, chaos } = this.programs, cos = Math.cos(view.yaw);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, columns);
+    gl.viewport(0, 0, w, 1);
+    gl.disable(gl.DEPTH_TEST);
+    let u = this.use(axis, { ...view, iters: 8 * view.iters }, 0, 0, shift);
+    gl.uniform4f(u.range, ...two(-x0 / cos, -px / cos));
+    gl.uniform1i(u.all, 0);
+    gl.uniform1i(u.columns, 1);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, image);
+    gl.viewport(0, 0, w, h);
+    gl.enable(gl.DEPTH_TEST);
+    u = this.use(chaos, view, 0, 0, shift);
+    gl.bindTexture(gl.TEXTURE_2D, this.columnTex);
+    gl.uniform4f(u.c, ...two(-x0 / cos, -px / cos));
+    gl.uniform4f(u.y, ...two(y0, view.h / h));
+    gl.uniform2f(u.perPitch, ...two(1 / Math.cos(view.pitch)));
+    gl.uniform1f(u.span, view.viewSpan ?? view.span);
+    gl.uniform1i(u.steps, Math.round(24 + 1.5 * Math.log2(Math.max(1, 3 / view.span))));
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    gl.disable(gl.BLEND);
+  },
+  // Desenha as colunas de `from` a `to` (frações da tela) da amostra n.
+  paint(target, view, n, from, to) {
+    this.setup(view.span < BIF_FINE);       // o som pode ter trocado a precisão
+    const { w, h, state, image } = this.target, { sheet, copy } = this.programs;
+    const c0 = Math.floor(from * w), cols = Math.floor(to * w) - c0, px = view.w / w, shift = halton(n + 1, 3);
+    const jx = n ? halton(n, 2) - 0.5 : 0, jy = n ? halton(n, 5) - 0.5 : 0, x0 = toDouble(view.cx) - view.w / 2 + (0.5 + jx) * px;
+    gl.disable(gl.BLEND);
+    if (from === 0) {
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, image);
+      gl.clearColor(0, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    }
+    if (this.segs.length && cols > 0) {
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(c0, 0, cols, BIF_ROWS);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, state);
+      gl.viewport(0, 0, w, BIF_ROWS);
+      gl.uniform1i(this.use(this.programs.state, view, x0, px, shift).far, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.disable(gl.SCISSOR_TEST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, image);
+      gl.viewport(0, 0, w, h);
+      gl.enable(gl.DEPTH_TEST);
+      const u = this.use(sheet, view, x0, px, shift);
+      gl.bindTexture(gl.TEXTURE_2D, this.state[0]);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.state[1]);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.uniform1i(u.info, 1);
+      gl.uniform1i(u.col0, c0);
+      gl.uniform1i(u.cols, cols);
+      gl.uniform1f(u.width, w);
+      gl.uniform1f(u.db, this.total() / BIF_ROWS);
+      gl.uniform2f(u.midY, ...two(toDouble(view.cy) + jy * view.h / h));
+      gl.uniform1f(u.halfY, view.h / 2);
+      gl.uniform1f(u.pxY, view.h / h);
+      gl.uniform3fv(u.pal, palData[view.palette ?? 0]);
+      gl.drawArraysInstanced(gl.LINES, 0, 2 * cols * BIF_ROWS, BIF_PHASES);
+    }
+    if (to >= 1) {
+      // De lado ou de cima o plano do eixo real não tem área: aí o caos vai em pontos.
+      const plane = Math.cos(view.pitch) > 0.1 && Math.abs(Math.cos(view.yaw)) > 0.05;
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      if (plane) this.drawChaos(view, x0, px, toDouble(view.cy) - view.h / 2 + (0.5 + jy) * view.h / h, shift);
+      this.drawAxis(image, w, h, view, [2 / view.w, 0, 0, 2 / view.h], shift, view.dot ?? Math.max(1, h / 900), 0.3, n ? 10 : 4, !plane);
+      gl.depthMask(true);
+      gl.disable(gl.DEPTH_TEST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(copy.prog);
+      gl.bindTexture(gl.TEXTURE_2D, this.imageTex);
+      if (n > 0) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); }
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.disable(gl.BLEND);
+    }
+    gl.disable(gl.DEPTH_TEST);
+  },
+  // Som: só o diagrama do eixo real. Cada valor do ciclo é uma nota.
+  scan(target, stepX, stepY) {
+    this.setup(target.span < BIF_FINE);
+    const rows = BANDS * SUB, row = (v, n) => { const k = 2 / (n * (v[0] ** 2 + v[1] ** 2)); return [v[0] * k, v[1] * k]; };
+    gl.bindFramebuffer(gl.FRAMEBUFFER, probe.fbo);
+    gl.disable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    this.drawAxis(probe.fbo, COLS, rows, target, [...row(stepX, COLS), ...row(stepY, rows)], 0.5, 1, 0, 8, true);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, probe.fbo);
+    gl.readPixels(0, 0, COLS, rows, gl.RGBA, gl.FLOAT, probe.px);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    const levels = new Float32Array(COLS * BANDS);
+    for (let c = 0; c < COLS; c++) {
+      const on = [];
+      for (let b = 0; b < BANDS; b++) for (let s = 0; s < SUB; s++) {
+        const y = b * SUB + s, i = c + 0.5 - COLS / 2, j = y + 0.5 - rows / 2;
+        if (!probe.px[4 * (y * COLS + c)]) continue;
+        if (Math.abs(i * stepX[0] + j * stepY[0]) > target.w / 2 || Math.abs(i * stepX[1] + j * stepY[1]) > target.h / 2) continue;
+        on.push(b);
+        break;
+      }
+      for (const b of on) levels[c * BANDS + b] = 1 / Math.sqrt(on.length);     // no caos soam muitas, mais baixo cada uma
+    }
+    return levels;
+  },
+  // Ponto do objeto no meio da tela, ou o meio do conjunto se nada passa por ali.
+  pivot() {
+    if (S.span > 1.5) return [0.75, 0, 0];
+    const { right, up, back } = cameraAxes(), a = toDouble(S.cx), y0 = toDouble(S.cy), rows = 2000, db = this.total() / rows;
+    const cos = Math.cos(S.yaw), sin = Math.sin(S.yaw), cp = Math.cos(S.pitch), sp = Math.sin(S.pitch);
+    let best = null;
+    const keep = (b, zr) => { const t = -b * cp - zr * sp; if (best === null || t > best) best = t; };
+    if (cp > 0.05 && Math.abs(cos) > 0.05) {
+      const c = -a / cos, b = c * sin, h = (b * sp - y0) / cp;
+      if (c >= -2 && c < -1.4 && h > c && h < c * c + c) keep(b, h);
+    }
+    for (const [lo, hi] of this.segs) for (let b = lo; b < hi; b += db) {
+      const cr = b * sin - a * cos, ci = -(a * sin + b * cos);
+      let x = 0, y = 0, k = 0;
+      for (; k < S.iters && x * x + y * y < 16; k++) [x, y] = [x * x - y * y + cr, 2 * x * y + ci];
+      if (k < S.iters) continue;
+      let dx = 0, dy = 0;
+      for (k = 0; k < 64; k++) {
+        if (k >= 32 && Math.abs(b * sp - x * cp - y0) < 0.01 * S.span + db * Math.abs(sp - cp * (dx * sin + dy * cos))) keep(b, x);
+        [dx, dy] = [2 * (x * dx - y * dy) + 1, 2 * (x * dy + y * dx)];
+        [x, y] = [x * x - y * y + cr, 2 * x * y + ci];
+      }
+    }
+    return right.map((r, i) => r * a + up[i] * y0 + back[i] * (best ?? 0));
+  },
+};
+// Vistas prontas: de cima é o Mandelbrot, de frente é o diagrama.
+const bifView = (yaw, pitch, span) => {
+  const { right, up } = cameraAxes({ yaw, pitch });
+  return { yaw, pitch, span, cx: 0.8 * right[0], cy: 0.8 * up[0] };
+};
+const BIF_VIEWS = { bTilt: bifView(0.16, 1.12, 2.5), bTop: bifView(0, Math.PI / 2, 3), bFront: bifView(0, 0, 4.4) };
+let flight = null;          // câmera indo para uma vista pronta
+function flyTo(to) {
+  const turn = Math.round((S.yaw - to.yaw) / (2 * Math.PI)) * 2 * Math.PI;
+  zoomAnim.log = 0;
+  flight = { t0: performance.now(), from: { yaw: S.yaw - turn, pitch: S.pitch, span: S.span, cx: toDouble(S.cx), cy: toDouble(S.cy) }, to };
+}
+function fly() {
+  if (!flight) return;
+  const x = Math.min(1, (performance.now() - flight.t0) / 1400), k = x * x * (3 - 2 * x), { from, to } = flight;
+  const mix = name => from[name] + (to[name] - from[name]) * k;
+  Object.assign(S, { yaw: mix('yaw'), pitch: mix('pitch'), span: from.span * (to.span / from.span) ** k, cx: fromDouble(mix('cx')), cy: fromDouble(mix('cy')) });
+  if (x === 1) flight = null;
+  changed();
+}
+
 const lyapunovKind = {
   source: LYAPUNOV, unit: () => 1, prepare() {},
   bind(u) {
@@ -1147,7 +1871,7 @@ const terrainKind = {
       };
       const [ix, fx] = cell(view.cx), [iy, fy] = cell(view.cy);
       oct.set([ix, iy, fx, fy], 4 * i);
-      info.set([view.span / 2 * 2 ** k, 1.1 * 2 ** (-e * HURST) * smooth(-5, 0, e) * (1 - smooth(9, 11, e)), k, 0], 4 * i);
+      info.set([view.span / 2 * 2 ** k, 1.1 * 2 ** (-e * HURST) * smooth(-5, 0, e) * (1 - smooth(9, 11, e)), k, (view.viewSpan ?? view.span) / view.span], 4 * i);
     }
     this.data = { oct, info };
   },
@@ -1427,6 +2151,9 @@ const FRACTALS = [
   { key: 'mandelbrot', name: 'Conjunto de Mandelbrot', group: REC_GROUP, kind: mandelKind, cx: -0.5, cy: 0, span: 3, minSpan: 1e-290,
     count: 'Iterações', min: 20, axes: ['Real', 'Imag.'], about: 'Quase-autossimilar. Dimensão da borda: 2.',
     auto: span => Math.min(MAX_ITER, Math.round(250 + 180 * Math.log10(Math.max(3 / span, 1)) ** 1.2)) },
+  { key: 'bifurcation', name: 'Mandelbrot + bifurcação (3D)', group: REC_GROUP, kind: bifKind, ...BIF_VIEWS.bTilt, minSpan: 5e-10,
+    count: 'Iterações', min: 50, max: 5000, axes: ['x', 'y'], about: 'A base é o Mandelbrot; a altura, os valores em que cada órbita se estabiliza. No eixo real surge o diagrama do mapa logístico: cada bifurcação fica onde dois discos se tocam. Arraste para girar; botão do scroll ou Ctrl + arrastar para mover.',
+    auto: span => Math.round(300 + 60 * Math.log2(Math.max(3 / span, 1))) },
   { key: 'lyapunov', name: 'Lyapunov (AB)', group: REC_GROUP, kind: lyapunovKind, sequence: 'AB', cx: 3, cy: 3, span: 2.1, minSpan: 3e-4,
     count: 'Iterações', min: 20, max: 5000, axes: ['a', 'b'], about: 'Quase-autossimilar. Colorido: estável. Preto: caos.', auto: () => 500 },
   { key: 'zircon', name: 'Lyapunov (Zircon Zity)', group: REC_GROUP, kind: lyapunovKind, sequence: 'BBBBBBAAAAAA', cx: 3, cy: 3.7, span: 0.7, minSpan: 3e-4,
@@ -1440,7 +2167,7 @@ const FRACTALS = [
   ifs('dragon', 'Curva do dragão', 2.6, 'Dimensão 2; a borda, 1,524.', 0.33),
   ifs('tsquare', 'T-Square', 2.3, 'Dimensão da borda: 1,585.'),
   { key: 'menger', name: 'Esponja de Menger (3D)', group: IFS_GROUP, kind: mengerKind, cx: 0, cy: 0, span: 3.8, minSpan: 3e-3, step: true, count: 'Ordem', max: 9,
-    axes: ['x', 'y'], about: 'Autossimilaridade exata. Dimensão 2,727. Arraste para girar; Ctrl + arrastar (ou dois dedos) para mover.', auto: span => clamp(Math.ceil(Math.log(2 * innerHeight / span / 3) / Math.log(3)), 1, 9) },
+    axes: ['x', 'y'], about: 'Autossimilaridade exata. Dimensão 2,727. Arraste para girar; botão do scroll ou Ctrl + arrastar (ou dois dedos) para mover.', auto: (span, h = innerHeight) => clamp(Math.ceil(Math.log(2 * h / span / 3) / Math.log(3)), 1, 9) },
   { key: 'terrain', name: 'Terreno fractal', group: RND_GROUP, kind: terrainKind, random: true, cx: 0, cy: 0, span: 1, minSpan: 1e-30, step: true, count: 'Oitavas', max: 18,
     axes: ['x', 'y'], about: 'Autossimilaridade estatística. Dimensão 2,15.', auto: () => 18 },
   { key: 'levy', name: 'Voo de Lévy', group: RND_GROUP, kind: levyKind, random: true, cx: 0, cy: 0, span: 2.3, minSpan: 2e-3, step: true, count: 'Passos 2^', max: 15,
@@ -1450,7 +2177,7 @@ const FRACTALS = [
     auto: (span, h = innerHeight) => clamp(Math.ceil(Math.log(0.1 * h / span) / Math.log(1.5)) + 2, 1, 400) },
 ];
 let F = FRACTALS[0];
-const home = f => ({ cx: fromDouble(f.cx), cy: fromDouble(f.cy), span: f.span, auto: true, yaw: HOME_YAW, pitch: HOME_PITCH });
+const home = f => ({ cx: fromDouble(f.cx), cy: fromDouble(f.cy), span: f.span, auto: true, yaw: f.yaw ?? HOME_YAW, pitch: f.pitch ?? HOME_PITCH });
 
 // ---------- Navegação ----------
 function resize() {
@@ -1492,9 +2219,12 @@ function smoothZoom(x, y, factor) {
 
 canvas.addEventListener('wheel', e => {
   e.preventDefault();
+  flight = null;
   const px = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
   smoothZoom(e.clientX, e.clientY, Math.exp(Math.max(-250, Math.min(250, px)) * 0.0025));
 }, { passive: false });
+// Sem isto o navegador liga a rolagem automática no botão do scroll.
+canvas.addEventListener('mousedown', e => { if (e.button === 1) e.preventDefault(); });
 canvas.addEventListener('dblclick', e => smoothZoom(e.clientX, e.clientY, 0.35));
 canvas.addEventListener('contextmenu', e => {
   e.preventDefault();
@@ -1504,16 +2234,19 @@ canvas.addEventListener('contextmenu', e => {
 // Um ponteiro arrasta; dois fazem pinça.
 const pointers = new Map();
 canvas.addEventListener('pointerdown', e => {
-  if (e.button !== 0) return;
+  const middle = e.button === 1;            // botão do scroll: sempre move, também nos 3D
+  if (e.button !== 0 && !middle) return;
   canvas.setPointerCapture(e.pointerId);
-  if (canAccumulate && !pointers.size && !draft && (selecting || e.shiftKey)) {
+  if (!middle && canAccumulate && !pointers.size && !draft && (selecting || e.shiftKey)) {
     zoomAnim.log = 0;
     draft = { id: e.pointerId, x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
     return;
   }
-  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, middle });
+  if (middle) canvas.style.cursor = 'grabbing';
   pivot = null;
   zoomAnim.log = 0;
+  flight = null;
 });
 canvas.addEventListener('pointermove', e => {
   if (draft?.id === e.pointerId) {
@@ -1532,7 +2265,7 @@ canvas.addEventListener('pointermove', e => {
     pan(dx / 2, dy / 2);
     if (before > 0 && after > 0) zoomAt((e.clientX + other.x) / 2, (e.clientY + other.y) / 2, before / after);
   } else if (dx || dy) {
-    if (F.kind === mengerKind && !e.ctrlKey) rotate(dx, dy);
+    if (F.kind.pivot && !e.ctrlKey && !p.middle) rotate(dx, dy);
     else pan(dx, dy);
   }
   p.x = e.clientX;
@@ -1541,6 +2274,7 @@ canvas.addEventListener('pointermove', e => {
 for (const type of ['pointerup', 'pointercancel']) {
   canvas.addEventListener(type, e => {
     pointers.delete(e.pointerId);
+    canvas.style.cursor = '';
     pivot = null;
     if (draft?.id === e.pointerId) finishDraft(type === 'pointerup');
   });
@@ -1624,6 +2358,7 @@ function setFractal(i) {
   F = FRACTALS[i % FRACTALS.length];
   Object.assign(S, kept[F.key] ?? home(F));
   zoomAnim.log = 0;
+  flight = null;
   clearArea();
   fractalChanged();
 }
@@ -1633,6 +2368,7 @@ function fractalChanged() {
   $('fractal').value = FRACTALS.indexOf(F);
   $('bSeed').hidden = !F.random;
   $('about').textContent = F.about;
+  $('views').hidden = F.kind !== bifKind;
   $('tScale').hidden = $('vScale').hidden = F.kind !== worldKind;
   $('tX').textContent = F.axes[0];
   $('tY').textContent = F.axes[1];
@@ -1651,14 +2387,136 @@ function setPalette(i) {
   $('palette').value = S.palette;
   changed();
 }
-function download(blob, ext) {
+function download(blob, ext, tag = '') {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `${F.key}_${(F.span / S.span).toExponential(1)}x.${ext}`;
+  a.download = `${F.key}_${(F.span / S.span).toExponential(1)}x${tag}.${ext}`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 }
+// ---------- Exportar em 4K ou 8K ----------
+// A imagem é desenhada em blocos, cada um com todas as amostras, e montada na
+// memória. A borda extra evita emendas nos fractais feitos de pontos e traços.
+const TILE_W = 960, TILE_H = 540, PAD = 8;
+let exporting = null;       // { cancelled }
+const pause = () => new Promise(done => setTimeout(done, 0));
+
+async function gpuDone() {
+  const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0), t0 = performance.now();
+  gl.flush();
+  do await pause(); while (!contextLost && gl.getSyncParameter(sync, gl.SYNC_STATUS) !== gl.SIGNALED);
+  gl.deleteSync(sync);
+  return performance.now() - t0;
+}
+
+// Devolve um canvas W x H com a vista atual, ou null se foi cancelado. Cabe tudo o
+// que está na tela: se a proporção for outra, aparece um pouco mais nas laterais ou no alto.
+async function renderLarge(W, H, state, progress) {
+  const kind = F.kind, samples = maxSamples(), span = Math.max(S.span, S.span * canvas.width / canvas.height * H / W), px = span / H;
+  const base = { ...S, span, iters: S.auto ? F.auto(span, H) : S.iters, viewSpan: span, dot: Math.max(1, H / 900) };
+  const w = TILE_W + 2 * PAD, h = TILE_H + 2 * PAD;
+  const target = (internal, type) => {
+    const tex = makeTexture(), fbo = gl.createFramebuffer();
+    gl.texImage2D(gl.TEXTURE_2D, 0, internal, w, h, 0, gl.RGBA, type, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    return { tex, fbo, free() { gl.deleteFramebuffer(fbo); gl.deleteTexture(tex); } };
+  };
+  const sum = canAccumulate ? target(gl.RGBA16F, gl.HALF_FLOAT) : target(gl.RGBA8, gl.UNSIGNED_BYTE);
+  const final = target(gl.RGBA8, gl.UNSIGNED_BYTE);
+  const sheet = Object.assign(document.createElement('canvas'), { width: W, height: H }), ctx = sheet.getContext('2d', { alpha: false });
+  const raw = new Uint8Array(4 * TILE_W * TILE_H), image = new ImageData(TILE_W, TILE_H);
+  const across = Math.ceil(W / TILE_W), down = Math.ceil(H / TILE_H), stopped = () => state.cancelled || contextLost;
+  // bands: faixas por amostra, se o fractal for pesado. batch: faixas por espera, se for leve.
+  let bands = 1, batch = 1, queued = 0;
+  if (kind === bifKind) kind.size = { w, h };
+  try {
+    const ready = async view => { while (!stopped() && kind.prepare(view) === false) await pause(); };
+    await ready({ ...base, w: span * W / H, h: span });       // no Mandelbrot, uma órbita só serve a todos os blocos
+    for (let i = 0; i < across * down; i++) {
+      const x = i % across * TILE_W, y = Math.floor(i / across) * TILE_H;
+      const view = { ...base, span: h * px, w: w * px, h: h * px,
+        cx: S.cx + fromDouble((x + TILE_W / 2 - W / 2) * px), cy: S.cy + fromDouble((H / 2 - y - TILE_H / 2) * px) };
+      await ready(view);
+      for (let n = 0; n < samples; n++) {
+        const parts = bands;
+        for (let k = 0; k < parts; k++) {
+          if (stopped()) return null;
+          if (kind.paint) kind.paint(sum.fbo, view, n, k / parts, (k + 1) / parts);
+          else {
+            const from = Math.round(h * k / parts);
+            gl.enable(gl.SCISSOR_TEST);
+            gl.scissor(0, from, w, Math.round(h * (k + 1) / parts) - from);
+            if (n > 0) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); }
+            drawFractal(colorProgram(kind), sum.fbo, w, h, n ? halton(n, 2) - 0.5 : 0, n ? halton(n, 3) - 0.5 : 0, null, null, view);
+            gl.disable(gl.BLEND);
+            gl.disable(gl.SCISSOR_TEST);
+          }
+          if (++queued < batch) continue;
+          const ms = await gpuDone();
+          if (ms < 20) { if (bands > 1) bands >>= 1; else batch = Math.min(64, 2 * batch); }
+          else if (ms > 60) { if (batch > 1) batch >>= 1; else bands = Math.min(64, 2 * bands); }
+          queued = 0;
+        }
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, final.fbo);
+      gl.viewport(0, 0, w, h);
+      gl.useProgram(show.prog);
+      gl.bindTexture(gl.TEXTURE_2D, sum.tex);
+      gl.uniform2f(show.u.res, w, h);
+      gl.uniform1f(show.u.zoom, 1);
+      gl.uniform2f(show.u.move, 0, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      await gpuDone();
+      if (stopped()) return null;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, final.fbo);
+      gl.readPixels(PAD, PAD, TILE_W, TILE_H, gl.RGBA, gl.UNSIGNED_BYTE, raw);
+      for (let row = 0; row < TILE_H; row++) image.data.set(raw.subarray(4 * TILE_W * row, 4 * TILE_W * (row + 1)), 4 * TILE_W * (TILE_H - 1 - row));
+      ctx.putImageData(image, x, y);
+      progress((i + 1) / (across * down));
+    }
+    return sheet;
+  } finally {
+    sum.free();
+    final.free();
+    if (kind === bifKind) kind.size = null;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  }
+}
+
+async function exportPng(W, H, tag) {
+  if (exporting) return;
+  const state = exporting = { cancelled: false }, t0 = performance.now();
+  zoomAnim.log = 0;
+  flight = null;
+  const say = text => { $('exportText').textContent = text; };
+  $('exportBar').value = 0;
+  say(`Desenhando ${W} × ${H}…`);
+  $('export').hidden = false;
+  $('exportStop').focus();
+  try {
+    const sheet = await renderLarge(W, H, state, done => {
+      $('exportBar').value = done;
+      const left = Math.ceil((performance.now() - t0) / 1000 * (1 / done - 1));
+      say(done < 1 ? `Desenhando ${W} × ${H}: ${Math.round(100 * done)}%, faltam cerca de ${left} s` : 'Gravando o PNG…');
+    });
+    if (!sheet) return;
+    const blob = await new Promise(done => sheet.toBlob(done, 'image/png'));
+    if (!blob) throw new Error('PNG vazio');
+    if (!state.cancelled) download(blob, 'png', tag);
+  } catch (e) {
+    console.error(e);
+    $('soundInfo').textContent = 'Não foi possível criar a imagem neste tamanho. Tente um menor.';
+  } finally {
+    exporting = null;
+    $('export').hidden = true;
+    job = null;             // os dados da vista foram trocados pelos dos blocos
+    changed();
+  }
+}
 async function savePng() {
+  const size = { '4k': [3840, 2160], '8k': [7680, 4320] }[$('pngSize').value];
+  if (size) return exportPng(...size, '_' + $('pngSize').value);
   await viewReady();
   present();                // o buffer do canvas só é legível logo após desenhar
   canvas.toBlob(blob => {
@@ -1670,7 +2528,7 @@ const actions = {
   '=': () => scaleIters(1),
   '-': () => scaleIters(-1),
   a: () => { S.auto = !S.auto; changed(); },
-  r: () => { Object.assign(S, home(F)); zoomAnim.log = 0; changed(); },
+  r: () => { Object.assign(S, home(F)); zoomAnim.log = 0; flight = null; changed(); },
   s: savePng,
   p: () => setPalette(S.palette + 1),
   f: () => setFractal(FRACTALS.indexOf(F) + 1),
@@ -1687,6 +2545,7 @@ const actions = {
   h: () => { $('panel').hidden = !$('panel').hidden; },
 };
 window.addEventListener('keydown', e => {
+  if (exporting) { if (e.key === 'Escape') exporting.cancelled = true; return; }
   if (e.target.type === 'number') { if (e.key === 'Enter') e.target.blur(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey || e.target instanceof HTMLSelectElement) return;
   actions[e.key.toLowerCase()]?.();
@@ -1696,6 +2555,9 @@ for (const [id, key] of [['bLess', '-'], ['bMore', '+'], ['bAuto', 'a'], ['bRese
   ['bArea', 'e'], ['bClear', 'x'], ['bSeed', 'g']]) {
   $(id).addEventListener('click', actions[key]);
 }
+$('exportStop').addEventListener('click', () => { if (exporting) exporting.cancelled = true; });
+$('pngSize').addEventListener('change', e => e.target.blur());
+for (const [id, view] of Object.entries(BIF_VIEWS)) $(id).addEventListener('click', () => flyTo(view));
 for (const group of new Set(FRACTALS.map(f => f.group))) {
   const g = document.createElement('optgroup');
   g.label = group;
@@ -1861,6 +2723,7 @@ function drawFractal({ prog, u }, target, w, h, jx, jy, axisX, axisY, view) {
 let front = null, job = null;
 let strip = 64;             // linhas por quadro; se ajusta à carga
 let fence = null, waited = 0;
+const maxSamples = () => canAccumulate ? F.kind.samples ?? MAX_SAMPLES : 1;
 const samplesDone = () => front?.id === viewId ? front.samples : 0;
 
 function gpuFree() {
@@ -1883,12 +2746,14 @@ function work() {
     if (S.auto) S.iters = autoIters();
     job = { view: viewOf(), id: viewId, buffer: front ? 1 - front.buffer : 0, samples: 0, y: 0, ready: false };
   }
-  if (job.samples >= MAX_SAMPLES) return false;
+  if (job.samples >= maxSamples()) return false;
   if (!job.ready) {
     if (F.kind.prepare(job.view) === false) return false;
     job.ready = true;
   }
   const { samples: n, view } = job, target = buffers[job.buffer].fbo, rows = Math.min(strip, canvas.height - job.y);
+  if (F.kind.paint) F.kind.paint(target, view, n, job.y / canvas.height, (job.y + rows) / canvas.height);
+  else {
   gl.enable(gl.SCISSOR_TEST);
   gl.scissor(0, job.y, canvas.width, rows);
   if (n > 0) { gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE); }
@@ -1897,12 +2762,13 @@ function work() {
     n ? halton(n, 2) - 0.5 : 0, n ? halton(n, 3) - 0.5 : 0, null, null, view);
   gl.disable(gl.BLEND);
   gl.disable(gl.SCISSOR_TEST);
+  }
   job.y += rows;
   if (job.y >= canvas.height) {
     job.y = 0;
     job.samples++;
     front = job;
-    if (job.samples === MAX_SAMPLES && job.id === viewId) saveView();
+    if (job.samples === maxSamples() && job.id === viewId) saveView();
   }
   fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
   gl.flush();
@@ -1937,7 +2803,7 @@ function updatePanel() {
   $('vIm').textContent = F.kind === worldKind ? latitudeOf(toDouble(S.cy)).toFixed(Math.min(digits, 13)) : short(S.cy);
   if (F.kind === worldKind) $('vScale').textContent = worldScale();
   $('vIter').textContent = `${S.iters} (${S.auto ? 'auto' : 'manual'})`;
-  $('vAA').textContent = n ? `${n}/${MAX_SAMPLES} amostras` : `desenhando ${Math.round(100 * (job?.y ?? 0) / canvas.height)}%`;
+  $('vAA').textContent = n ? `${n}/${maxSamples()} amostras` : `desenhando ${Math.round(100 * (job?.y ?? 0) / canvas.height)}%`;
   $('bAuto').setAttribute('aria-pressed', S.auto);
 }
 
@@ -2030,6 +2896,7 @@ function scanView(target = scanTarget()) {
   const rows = BANDS * SUB, { w: W, h: H } = target;
   const { move, notes, travel, length } = sweepGeometry(W, H);
   const stepX = move.map(x => x * travel / COLS), stepY = notes.map(x => x * length / rows);
+  if (F.kind.scan) return F.kind.scan(target, stepX, stepY);
   F.kind.prepare(target, true);
   drawFractal(probeProgram(F.kind), probe.fbo, COLS, rows, 0, 0, stepX, stepY, target);
   if (job?.ready) F.kind.prepare(job.view, true);      // devolve os dados da vista, se foram trocados
@@ -2214,7 +3081,7 @@ async function toggleSound(on = !soundOn) {
 
 // Durante o movimento refaz a leitura no máximo 6 vezes por segundo.
 function refreshScan() {
-  if (!front) return;
+  if (!front || exporting) return;
   const target = scanTarget();
   if (scan?.key === target.key) return;
   const now = performance.now();
@@ -2335,11 +3202,13 @@ function loadView() {
   }
   setPalette(Math.max(0, Math.trunc(+pal) || 0));
 }
-window.addEventListener('hashchange', () => { loadView(); fractalChanged(); });
+window.addEventListener('hashchange', () => { if (exporting) return; loadView(); fractalChanged(); });
 
 let shownId = -1;
 function frame() {
   if (contextLost) return;
+  if (exporting) { updateSound(); requestAnimationFrame(frame); return; }
+  fly();
   if (zoomAnim.log !== 0) {
     const step = Math.abs(zoomAnim.log) < 0.005 ? zoomAnim.log : zoomAnim.log * 0.22;
     zoomAnim.log -= step;
